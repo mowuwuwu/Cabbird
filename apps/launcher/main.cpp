@@ -11,6 +11,7 @@
 #include "cabbird/platform_ui_layout.hpp"
 #include "cabbird/config.hpp"
 #include "desktop_surface.hpp"
+#include "prelaunch_file.hpp"
 #include "cabbird/launcher/release_update.hpp"
 #include "cabbird/platform_notice.hpp"
 #include "cabbird/telemetry.hpp"
@@ -176,6 +177,30 @@ struct LauncherUpdateStatus final {
 };
 
 
+namespace prelaunch = cabbird::launcher::prelaunch;
+
+struct LauncherPrelaunchPreview final {
+    prelaunch::Status status{prelaunch::Status::not_checked};
+    std::string key;
+    char before{};
+    char after{};
+};
+
+int PrelaunchExperimentIndex(const prelaunch::Experiment experiment) noexcept {
+    const auto it = std::ranges::find(prelaunch::kExperiments, experiment);
+    return it == prelaunch::kExperiments.end() ? 0 : static_cast<int>(it - prelaunch::kExperiments.begin());
+}
+
+struct LauncherPrelaunchSnapshot final {
+    std::array<LauncherPrelaunchPreview, prelaunch::kExperiments.size()> options;
+    std::string guid;
+    std::optional<prelaunch::Experiment> active;
+    int selection{};
+    bool checked{};
+    bool checking{};
+    bool show_difference{};
+};
+
 struct LauncherSnapshot final {
     cabbird::launcher::AzurPromiliaClient selected_client{
         cabbird::launcher::AzurPromiliaClient::MainlandChina};
@@ -205,6 +230,8 @@ struct LauncherSnapshot final {
     bool busy{};
     LauncherMessage message;
     MessageKind message_kind{MessageKind::Neutral};
+    LauncherPrelaunchSnapshot prelaunch;
+    std::uint64_t prelaunch_selection_revision{};
 };
 
 std::filesystem::path ExecutablePath() {
@@ -792,6 +819,7 @@ public:
             std::scoped_lock lock(state_mutex_);
             if (state_.busy) return;
             client = state_.selected_client;
+            if (state_.game_directory != directory) InvalidatePrelaunchLocked();
             state_.game_directory = std::move(directory);
             configuration_.For(client).game_directory = state_.game_directory;
         }
@@ -805,6 +833,60 @@ public:
                     MessageKind::Error, saved.message);
             }
         });
+    }
+
+    void CheckPrelaunch(const cabbird::launcher::AzurPromiliaClient client,
+        const std::filesystem::path& directory) {
+        std::uint64_t revision{};
+        {
+            std::scoped_lock lock(state_mutex_);
+            if (state_.busy || state_.prelaunch.checking || state_.selected_client != client ||
+                directory.empty() || state_.game_directory != directory) return;
+            revision = state_.prelaunch_selection_revision;
+            state_.prelaunch.checking = true;
+        }
+        const auto still_selected = [this, client, directory, revision] {
+            return state_.prelaunch_selection_revision == revision &&
+                state_.selected_client == client && state_.game_directory == directory;
+        };
+        if (!Queue(std::nullopt, [this, client, directory, still_selected] {
+            LauncherPrelaunchSnapshot result;
+            result.checked = true;
+            try {
+                using Client = cabbird::launcher::AzurPromiliaClient;
+                const auto client_id = client == Client::MainlandChina ? "mainlandChina"
+                    : client == Client::Japan ? "jp" : "global";
+                auto read = prelaunch::ReadPreviews(client_id, directory);
+                result.guid = std::move(read.previews.front().guid);
+                result.active = read.previews.front().active;
+                if (result.active) result.selection = PrelaunchExperimentIndex(*result.active);
+                for (std::size_t index = 0; index < result.options.size(); ++index) {
+                    auto& option = read.previews[index];
+                    result.options[index] = {option.status, std::move(option.key), option.before, option.after};
+                }
+            } catch (...) {
+                for (auto& option : result.options) option.status = prelaunch::Status::unreadable;
+            }
+            std::scoped_lock lock(state_mutex_);
+            if (still_selected()) state_.prelaunch = std::move(result);
+        })) {
+            std::scoped_lock lock(state_mutex_);
+            if (still_selected()) state_.prelaunch.checking = false;
+        }
+    }
+
+    void SelectPrelaunchExperiment(const int index) {
+        std::scoped_lock lock(state_mutex_);
+        if (!state_.prelaunch.checked || state_.prelaunch.checking || index < 0 ||
+            static_cast<std::size_t>(index) >= state_.prelaunch.options.size()) return;
+        state_.prelaunch.selection = index;
+        state_.prelaunch.show_difference = false;
+    }
+
+    void ShowPrelaunchDifference() {
+        std::scoped_lock lock(state_mutex_);
+        if (state_.prelaunch.checked && !state_.prelaunch.checking)
+            state_.prelaunch.show_difference = true;
     }
 
     void RefreshProcesses() {
@@ -881,6 +963,7 @@ public:
             configuration_.selected_client = client;
             const auto& selected = configuration_.Selected();
             state_.selected_client = client;
+            InvalidatePrelaunchLocked();
             state_.game_directory = selected.game_directory;
             state_.launcher_executable = selected.launcher_executable;
             state_.launcher_executable_approved = selected.launcher_executable_approved;
@@ -1560,13 +1643,20 @@ private:
             (runtime_directory_ / CABBIRD_TEXT(L"cabbird.ini")).c_str()) != FALSE;
     }
 
-    bool Queue(cabbird::MessageId activity, Work work) {
+    void InvalidatePrelaunchLocked() {
+        state_.prelaunch = {};
+        ++state_.prelaunch_selection_revision;
+    }
+
+    bool Queue(const std::optional<cabbird::MessageId> activity, Work work) {
         {
             std::scoped_lock lock(state_mutex_);
             if (state_.busy) return false;
             state_.busy = true;
-            state_.message = MakeLauncherMessage(activity);
-            state_.message_kind = MessageKind::Neutral;
+            if (activity) {
+                state_.message = MakeLauncherMessage(*activity);
+                state_.message_kind = MessageKind::Neutral;
+            }
         }
         {
             std::scoped_lock lock(queue_mutex_);
@@ -1651,6 +1741,7 @@ private:
             configuration_ = std::move(configuration);
             const auto& selected = configuration_.Selected();
             state_.selected_client = configuration_.selected_client;
+            InvalidatePrelaunchLocked();
             state_.skip_official_launcher = configuration_.skip_official_launcher;
             state_.close_after_attach = configuration_.close_after_attach;
             state_.compatibility_mode = configuration_.compatibility_mode;
@@ -1695,6 +1786,7 @@ private:
         std::scoped_lock lock(state_mutex_);
         configuration_.For(client) = discovered;
         if (state_.selected_client == client) {
+            if (state_.game_directory != discovered.game_directory) InvalidatePrelaunchLocked();
             state_.game_directory = discovered.game_directory;
             state_.launcher_executable = discovered.launcher_executable;
             state_.launcher_executable_approved = discovered.launcher_executable_approved;
@@ -2501,6 +2593,9 @@ struct LauncherActions final {
     std::function<void(const std::string&, int)> set_background;
     std::function<void(std::filesystem::path)> import_background;
     std::function<void(float)> set_surface_opacity;
+    std::function<void(cabbird::launcher::AzurPromiliaClient, const std::filesystem::path&)> check_prelaunch;
+    std::function<void(int)> select_prelaunch_experiment;
+    std::function<void()> show_prelaunch_difference;
 };
 
 LauncherActions ActionsFor(LauncherController& controller) {
@@ -2525,7 +2620,12 @@ LauncherActions ActionsFor(LauncherController& controller) {
         [&controller](int limit) { controller.SetFrameRateLimit(limit); },
         [&controller](const std::string& path, int mode) { controller.SetBackground(path, mode); },
         [&controller](std::filesystem::path path) { controller.ImportBackground(std::move(path)); },
-        [&controller](float opacity) { controller.SetSurfaceOpacity(opacity); }};
+        [&controller](float opacity) { controller.SetSurfaceOpacity(opacity); },
+        [&controller](cabbird::launcher::AzurPromiliaClient client, const std::filesystem::path& directory) {
+            controller.CheckPrelaunch(client, directory);
+        },
+        [&controller](int index) { controller.SelectPrelaunchExperiment(index); },
+        [&controller] { controller.ShowPrelaunchDifference(); }};
 }
 
 void DrawLauncherTitleBar(HWND window, Graphics& graphics) {
@@ -2599,7 +2699,7 @@ int ClientIndex(const cabbird::launcher::AzurPromiliaClient client) noexcept {
     return found == kClientOrder.end() ? 0 : static_cast<int>(found - kClientOrder.begin());
 }
 
-void DrawLauncherModes(LauncherMode& mode, const LauncherActions& actions,
+bool DrawLauncherModes(LauncherMode& mode, const LauncherActions& actions,
     const LauncherSnapshot& snapshot, const cabbird::Translator& translator) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Scale(16.0f, 9.0f));
     ImGui::BeginChild("LauncherModes", {0.0f, Scale(kModeHeight)},
@@ -2623,7 +2723,9 @@ void DrawLauncherModes(LauncherMode& mode, const LauncherActions& actions,
     client_options.scale = g_launcher_dpi_scale;
     client_options.disabled_mask = snapshot.busy ? 0b111U : 0U;
     int client = ClientIndex(snapshot.selected_client);
-    if (cabbird::glass::SegmentedControl("launcher-client", clients, client, client_options)) {
+    const bool client_changed = cabbird::glass::SegmentedControl(
+        "launcher-client", clients, client, client_options);
+    if (client_changed) {
         actions.select_client(kClientOrder[static_cast<std::size_t>(client)]);
         g_launcher_hotkey_capture = false;
     }
@@ -2644,6 +2746,7 @@ void DrawLauncherModes(LauncherMode& mode, const LauncherActions& actions,
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
+    return client_changed;
 }
 
 void DrawReadOnlyPath(const char* id, const std::filesystem::path& path, float trailing_width,
@@ -2658,15 +2761,19 @@ void DrawReadOnlyPath(const char* id, const std::filesystem::path& path, float t
     ImGui::PopStyleVar(2);
 }
 
-void DrawLauncherPaths(HWND window, const LauncherActions& actions,
+bool DrawLauncherPaths(HWND window, const LauncherActions& actions,
     const LauncherSnapshot& snapshot, const cabbird::Translator& translator) {
+    bool path_changed{};
     ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherSectionUnityLauncherDirectory));
     DrawReadOnlyPath("##UnityLauncherDirectory", snapshot.launcher_executable.parent_path(), 54.0f, translator);
     ImGui::SameLine(0.0f, Scale(12.0f));
     if (IconButton("choose-unity-launcher", 0xe838,
             Text(translator, cabbird::MessageId::LauncherChooseUnityLauncher), !snapshot.busy)) {
         if (const auto selected = ChooseLauncherExecutable(window, snapshot.launcher_executable,
-                snapshot.selected_client, translator)) actions.select_launcher_executable(*selected);
+                snapshot.selected_client, translator)) {
+            actions.select_launcher_executable(*selected);
+            path_changed = true;
+        }
     }
     ImGui::Dummy(Scale(0.0f, 2.0f));
     ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherSectionGameDirectory));
@@ -2675,8 +2782,106 @@ void DrawLauncherPaths(HWND window, const LauncherActions& actions,
     if (IconButton("choose-game-directory", 0xe838,
             Text(translator, cabbird::MessageId::LauncherChooseGameDirectory), !snapshot.busy)) {
         if (const auto selected = ChooseGameDirectory(window, snapshot.game_directory,
-                snapshot.selected_client, translator))
+                snapshot.selected_client, translator)) {
             actions.select_game_directory(*selected);
+            path_changed = true;
+        }
+    }
+    return path_changed;
+}
+
+constexpr std::array<cabbird::MessageId, prelaunch::kExperiments.size()> kPrelaunchExperimentNames{
+    cabbird::MessageId::LauncherPrelaunchGcTwo, cabbird::MessageId::LauncherPrelaunchGcOne,
+    cabbird::MessageId::LauncherPrelaunchRecordingOff, cabbird::MessageId::LauncherPrelaunchAsyncOn};
+
+cabbird::MessageId PrelaunchStatusMessage(const prelaunch::Status status) noexcept {
+    using Status = prelaunch::Status;
+    using Id = cabbird::MessageId;
+    switch (status) {
+    case Status::unsupported_client: return Id::LauncherPrelaunchUnsupportedClient;
+    case Status::missing_path: return Id::LauncherPrelaunchMissingFile;
+    case Status::unsafe_path: return Id::LauncherPrelaunchUnsafePath;
+    case Status::invalid_structure: return Id::LauncherPrelaunchInvalidFile;
+    case Status::unknown_build: return Id::LauncherPrelaunchUnknownBuild;
+    case Status::changed_file: return Id::LauncherPrelaunchChangedFile;
+    case Status::restore_first: return Id::LauncherPrelaunchRestoreFirst;
+    case Status::unchanged: return Id::LauncherPrelaunchUnchanged;
+    default: return Id::LauncherPrelaunchUnreadableFile;
+    }
+}
+
+void DrawPrelaunch(const LauncherActions& actions, const LauncherSnapshot& snapshot,
+    const cabbird::Translator& translator) {
+    using Id = cabbird::MessageId;
+    using Status = prelaunch::Status;
+    const auto title = std::string(Text(translator, Id::LauncherPrelaunchTitle)) +
+        "###prelaunch-" + std::to_string(snapshot.prelaunch_selection_revision);
+    if (!ImGui::CollapsingHeader(title.c_str())) return;
+    if (snapshot.game_directory.empty()) {
+        ImGui::TextWrapped("%s", Text(translator, Id::LauncherPrelaunchNoDirectory));
+        return;
+    }
+    const auto& state = snapshot.prelaunch;
+    const bool can_check = !snapshot.busy && !state.checking;
+    ImGui::BeginDisabled(!can_check);
+    const bool recheck = ImGui::Button(Text(translator, Id::LauncherPrelaunchRefresh));
+    ImGui::EndDisabled();
+    if (can_check && (!state.checked || recheck)) {
+        actions.check_prelaunch(snapshot.selected_client, snapshot.game_directory);
+        return;
+    }
+    if (state.checking) {
+        ImGui::TextUnformatted(Text(translator, Id::LauncherPrelaunchChecking));
+        return;
+    }
+    if (!state.checked) return;
+    if (!state.guid.empty()) {
+        const auto build = Format(translator, Id::LauncherPrelaunchBuild, {state.guid});
+        ImGui::TextWrapped("%s", build.c_str());
+    }
+    const auto status = state.options.front().status;
+    if (status != Status::ready && status != Status::unchanged && status != Status::restore_first) {
+        ImGui::TextWrapped("%s", Text(translator, PrelaunchStatusMessage(status)));
+        return;
+    }
+    const auto current = state.active
+        ? Format(translator, Id::LauncherPrelaunchKnownVariant,
+            {Text(translator, kPrelaunchExperimentNames[PrelaunchExperimentIndex(*state.active)])})
+        : std::string(Text(translator, Id::LauncherPrelaunchBaseline));
+    ImGui::TextWrapped("%s", current.c_str());
+
+    ImGui::TextUnformatted(Text(translator, Id::LauncherPrelaunchExperiment));
+    int selected = state.selection;
+    const auto selection_index = static_cast<std::size_t>(selected);
+    const std::array options{
+        Text(translator, kPrelaunchExperimentNames[0]), Text(translator, kPrelaunchExperimentNames[1]),
+        Text(translator, kPrelaunchExperimentNames[2]), Text(translator, kPrelaunchExperimentNames[3])};
+    ImGui::SetNextItemWidth(-1);
+    ImGui::BeginDisabled(snapshot.busy);
+    const bool selection_changed = ImGui::Combo("##prelaunch-experiment", &selected,
+        options.data(), static_cast<int>(options.size()));
+    ImGui::EndDisabled();
+    if (selection_changed) {
+        actions.select_prelaunch_experiment(selected);
+        return;
+    }
+    const auto& option = state.options[selection_index];
+    if (option.status != Status::ready && option.status != Status::unchanged) {
+        ImGui::TextWrapped("%s", Text(translator, PrelaunchStatusMessage(option.status)));
+        return;
+    }
+    if (option.status == Status::unchanged) {
+        ImGui::TextWrapped("%s", Text(translator, Id::LauncherPrelaunchUnchanged));
+    }
+    if (option.key.empty()) return;
+    ImGui::BeginDisabled(snapshot.busy);
+    if (ImGui::Button(Text(translator, Id::LauncherPrelaunchPreview))) actions.show_prelaunch_difference();
+    ImGui::EndDisabled();
+    if (state.show_difference) {
+        const std::string before(1, option.before), after(1, option.after);
+        const auto diff = Format(translator, Id::LauncherPrelaunchDifference, {option.key, before, after});
+        ImGui::TextWrapped("%s", diff.c_str());
+        ImGui::TextWrapped("%s", Text(translator, Id::LauncherPrelaunchNextLaunch));
     }
 }
 
@@ -2741,7 +2946,7 @@ void DrawProcessOverview(const LauncherActions& actions, const LauncherSnapshot&
 }
 
 void DrawLaunchMode(HWND window, const LauncherActions& actions, const LauncherSnapshot& snapshot,
-    const cabbird::Translator& translator) {
+    const cabbird::Translator& translator, const bool client_changed) {
     // The action row belongs to the pane, while paths, process status and long
     // diagnostics scroll independently above it on smaller windows.
     const float action_y = ImGui::GetContentRegionMax().y - Scale(kLaunchActionRowBottom);
@@ -2750,7 +2955,8 @@ void DrawLaunchMode(HWND window, const LauncherActions& actions, const LauncherS
     ImGui::BeginChild("LauncherLaunchContent", {0.0f, content_height},
         ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
     ImGui::PopStyleVar();
-    DrawLauncherPaths(window, actions, snapshot, translator);
+    const bool path_changed = DrawLauncherPaths(window, actions, snapshot, translator);
+    if (!client_changed && !path_changed) DrawPrelaunch(actions, snapshot, translator);
     ImGui::Spacing();
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherSettingSkipOfficialLauncher));
@@ -3581,7 +3787,7 @@ void DrawLauncher(HWND window, Graphics& graphics, const LauncherSnapshot& snaps
     DrawLauncherThemeImages(graphics, snapshot.theme_layout, origin, size, false);
     cabbird::glass::CaptureBackdrop(ImGui::GetWindowDrawList());
     DrawLauncherTitleBar(window, graphics);
-    DrawLauncherModes(mode, actions, snapshot, translator);
+    const bool client_changed = DrawLauncherModes(mode, actions, snapshot, translator);
     const ImVec2 card_min(origin.x + Scale(14.0f), ImGui::GetCursorScreenPos().y);
     const ImVec2 card_max(origin.x + size.x - Scale(14.0f), origin.y + size.y - Scale(14.0f));
     cabbird::glass::SurfaceOptions card;
@@ -3592,7 +3798,7 @@ void DrawLauncher(HWND window, Graphics& graphics, const LauncherSnapshot& snaps
     ImGui::BeginChild("LauncherBody", {size.x - Scale(28.0f), -Scale(14.0f)},
         ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
     if (mode == LauncherMode::Launch) {
-        DrawLaunchMode(window, actions, snapshot, translator);
+        DrawLaunchMode(window, actions, snapshot, translator, client_changed);
     } else DrawSettingsMode(window, actions, snapshot, translator);
     ImGui::EndChild(); ImGui::PopStyleVar();
     DrawLauncherThemeImages(graphics, snapshot.theme_layout, origin, size, true);

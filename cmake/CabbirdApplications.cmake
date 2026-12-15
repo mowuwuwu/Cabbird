@@ -67,6 +67,8 @@ add_executable(cabbird_launcher WIN32
     apps/launcher/main.cpp
     apps/launcher/CabbirdLauncher.manifest
     src/launcher/release_update.cpp
+    src/launcher/prelaunch_plan.cpp
+    src/launcher/prelaunch_file.cpp
     apps/launcher/desktop_surface.hpp
     "${CABBIRD_LAUNCHER_RESOURCES_RC}"
     ${CABBIRD_IMGUI_DX11_SOURCES}
@@ -79,6 +81,7 @@ set_target_properties(cabbird_launcher PROPERTIES
 )
 target_include_directories(cabbird_launcher PRIVATE
     include
+    src/launcher
     "${imgui_SOURCE_DIR}"
     "${imgui_SOURCE_DIR}/backends"
 )
@@ -92,7 +95,7 @@ target_link_libraries(cabbird_launcher PRIVATE
     cabbird_mem
     cabbird_core
     cabbird_manual_map
-    d3d11 dxgi dxguid dwmapi dcomp shell32 ole32 comdlg32
+    d3d11 dxgi dxguid dwmapi dcomp shell32 ole32 comdlg32 bcrypt
 )
 
 target_link_options(cabbird_launcher PRIVATE
